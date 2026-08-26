@@ -1,6 +1,7 @@
 import sys
 import os
 import re
+import json
 import shutil
 import difflib
 from pathlib import Path
@@ -9,22 +10,55 @@ from typing import List, Tuple, Optional
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QTextEdit, QPushButton, QFileDialog, QMenuBar, QMenu,
-    QMessageBox, QSplitter, QLabel, QStatusBar, QToolBar,
+    QMessageBox, QSplitter, QLabel, QStatusBar, QToolBar, QLineEdit,
     QButtonGroup, QDialog, QListWidget, QListWidgetItem,
     QProgressDialog, QInputDialog, QComboBox, QCheckBox,
     QTableWidget, QTableWidgetItem, QHeaderView, QToolButton, QGroupBox,
     QRubberBand
 )
-from PyQt6.QtCore import Qt, QMimeData, QUrl, QSize, pyqtSignal, QRect, QPoint
+from PyQt6.QtCore import Qt, QMimeData, QUrl, QSize, pyqtSignal, QRect, QPoint, QEvent, QByteArray
 from PyQt6.QtGui import (
     QAction, QIcon, QFont, QTextCursor, QTextCharFormat,
     QColor, QSyntaxHighlighter, QDragEnterEvent, QDropEvent,
-    QDragLeaveEvent,     QKeySequence
+    QDragLeaveEvent, QKeySequence, QTextDocument
 )
 
 # Supported plain-text formats for import / drag-drop / compare
 TEXT_EXTS = ('.md', '.markdown', '.txt', '.text', '.mdown', '.mkd')
 TEXT_FILTER = "文本文件 (*.md *.markdown *.txt *.text *.mdown *.mkd);;所有文件 (*.*)"
+
+# Shared green theme used by the main window and all popup dialogs
+GREEN_THEME = """
+    QMainWindow, QDialog { background-color: #E8F5E9; }
+    QToolBar { background-color: #F1F8E9; border: none; spacing: 4px; padding: 4px; }
+    QPushButton {
+        background-color: #FFFFFF; border: 1px solid #A5D6A7;
+        border-radius: 4px; padding: 6px 12px; color: #2E7D32;
+    }
+    QPushButton:hover { background-color: #C8E6C9; }
+    QPushButton:pressed { background-color: #81C784; }
+    QPushButton:checked { background-color: #4CAF50; color: white; }
+    QTextEdit, QLineEdit, QPlainTextEdit {
+        background-color: #FFFFFF; border: 1px solid #A5D6A7; border-radius: 4px;
+    }
+    QListWidget, QTableWidget, QComboBox {
+        background-color: #FFFFFF; border: 1px solid #A5D6A7; border-radius: 4px;
+    }
+    QHeaderView::section {
+        background-color: #F1F8E9; color: #2E7D32; border: 1px solid #A5D6A7;
+    }
+    QGroupBox {
+        border: 1px solid #A5D6A7; border-radius: 6px; margin-top: 10px; padding-top: 8px;
+        color: #2E7D32; font-weight: bold;
+    }
+    QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 4px; }
+    QCheckBox { color: #2E7D32; spacing: 4px; }
+    QMenuBar { background-color: #F1F8E9; color: #2E7D32; }
+    QMenuBar::item:selected { background-color: #C8E6C9; }
+    QMenu { background-color: #FFFFFF; border: 1px solid #A5D6A7; }
+    QMenu::item:selected { background-color: #C8E6C9; }
+    QStatusBar { background-color: #F1F8E9; color: #2E7D32; }
+"""
 
 
 class MarkdownHighlighter(QSyntaxHighlighter):
@@ -65,9 +99,11 @@ class MarkdownHighlighter(QSyntaxHighlighter):
 class ChapterInfo:
     def __init__(self, text: str, line_num: int):
         self.text = text
+        self.original_text = text  # original line as-is, including any leading #
         self.line_num = line_num
         self.checked = False
-        self.level = 2  # default level
+        self.level = 2  # target heading level (editable), 0 = body (no #)
+        self.current_level = 0  # existing heading level based on # count
         self.category = ""
 
 
@@ -123,44 +159,83 @@ class RubberTableWidget(QTableWidget):
 
 class ChapterDialog(QDialog):
     CATEGORIES = ['全部', '篇/卷/部', '章', '节/课', '序号']
+    LEVELS = ['全部', 'H0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, mw=None):
+        super().__init__(None)
+        self.mw = mw
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMinimizeButtonHint | Qt.WindowType.WindowMaximizeButtonHint | Qt.WindowType.WindowSystemMenuHint)
         self.setWindowTitle("识别章节")
-        self.resize(760, 620)
+        self.setStyleSheet(GREEN_THEME)
+        self.resize(820, 640)
         self.chapter_infos: List[ChapterInfo] = []
-        self.current_filter = '全部'
+        self.filter_level = '全部'
+        self.filter_cat = '全部'
+        self.search_term = ''
+        self._loaded_text = ""
         self.setup_ui()
 
     def setup_ui(self):
         layout = QVBoxLayout(self)
 
-        info_label = QLabel("点击下方某一行即可选中/取消（无需勾选框）；也可用鼠标左键或右键拖拽框选多行；可按分类筛选；每行可单独设级别。")
-        info_label.setStyleSheet("font-weight: bold; padding: 4px;")
-        layout.addWidget(info_label)
+        # Search row (above filters): long search box
+        search_bar = QHBoxLayout()
+        find_btn = QToolButton()
+        find_btn.setText("🔍")
+        find_btn.setToolTip("查找章节（Ctrl+F）")
+        find_btn.setStyleSheet("font-size: 16px; padding: 2px 8px;")
+        find_btn.clicked.connect(lambda: (self.search_edit.setFocus(), self.search_edit.selectAll()))
+        search_bar.addWidget(find_btn)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("查找章节（输入标题关键字，Ctrl+F 聚焦）")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(self.on_search)
+        search_bar.addWidget(self.search_edit, 1)
+        refresh_btn = QToolButton()
+        refresh_btn.setText("🔄")
+        refresh_btn.setToolTip("刷新：从主页重新读取最新文本")
+        refresh_btn.setStyleSheet("font-size: 16px; padding: 2px 8px;")
+        refresh_btn.clicked.connect(self.refresh_from_editor)
+        search_bar.addWidget(refresh_btn)
+        layout.addLayout(search_bar)
 
-        # Category filter buttons
-        filter_layout = QHBoxLayout()
-        filter_layout.addWidget(QLabel("筛选:"))
-        self.filter_group = QButtonGroup(self)
-        self.filter_group.setExclusive(True)
+        # Tier-1 filter: existing heading level (by # count)
+        level_filter_layout = QHBoxLayout()
+        level_filter_layout.addWidget(QLabel("现有层级:"))
+        self.level_group = QButtonGroup(self)
+        self.level_group.setExclusive(True)
+        for lv in self.LEVELS:
+            btn = QPushButton(lv)
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _=False, l=lv: self.on_level_filter(l))
+            self.level_group.addButton(btn)
+            level_filter_layout.addWidget(btn)
+        self.level_group.buttons()[0].setChecked(True)  # 全部
+        layout.addLayout(level_filter_layout)
+
+        # Tier-2 filter: category (篇/章/节/序号)
+        cat_filter_layout = QHBoxLayout()
+        cat_filter_layout.addWidget(QLabel("分类:"))
+        self.cat_group = QButtonGroup(self)
+        self.cat_group.setExclusive(True)
         for cat in self.CATEGORIES:
             btn = QPushButton(cat)
             btn.setCheckable(True)
-            btn.clicked.connect(lambda _=False, c=cat: self.apply_filter(c))
-            self.filter_group.addButton(btn)
-            filter_layout.addWidget(btn)
-        self.filter_group.buttons()[0].setChecked(True)  # 全部
-        layout.addLayout(filter_layout)
+            btn.clicked.connect(lambda _=False, c=cat: self.on_cat_filter(c))
+            self.cat_group.addButton(btn)
+            cat_filter_layout.addWidget(btn)
+        self.cat_group.buttons()[0].setChecked(True)  # 全部
+        layout.addLayout(cat_filter_layout)
 
-        # Table: [选择] [类别] [标题文本] [级别]
-        self.table = RubberTableWidget(0, 4)
+        # Table: [选择] [类别] [标题文本] [级别] [预览]
+        self.table = RubberTableWidget(0, 5)
         self.table.rectSelected.connect(self.on_rubber_select)
-        self.table.setHorizontalHeaderLabels(["选择", "类别", "标题文本", "级别"])
+        self.table.setHorizontalHeaderLabels(["选择", "类别", "标题文本", "级别", "预览"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -181,9 +256,9 @@ class ChapterDialog(QDialog):
         level_layout = QHBoxLayout()
         level_layout.addWidget(QLabel("选中项统一设为:"))
         self.level_combo = QComboBox()
-        for i in range(1, 7):
+        for i in range(0, 7):
             self.level_combo.addItem(f"H{i}", i)
-        self.level_combo.setCurrentIndex(1)  # default H2
+        self.level_combo.setCurrentIndex(1)  # default H1
         level_layout.addWidget(self.level_combo)
         apply_level_btn = QPushButton("应用级别到选中项")
         apply_level_btn.clicked.connect(self.apply_level_to_checked)
@@ -200,15 +275,79 @@ class ChapterDialog(QDialog):
         button_box.addWidget(cancel_btn)
         layout.addLayout(button_box)
 
-    def apply_filter(self, cat: str):
-        self.current_filter = cat
+        info_label = QLabel("每行可单独设级别（H0=正文，H1~H6=标题层级）；表格“预览”列实时显示加 # 效果，点“应用修改”才写入主页。可用两层筛选：先按现有标题层级，再按篇/章/节分类。")
+        info_label.setStyleSheet("color: #2E7D32; padding: 4px;")
+        info_label.setWordWrap(True)
+        layout.addWidget(info_label)
+
+    def on_level_filter(self, lv: str):
+        self.filter_level = lv
+        self.apply_filters()
+
+    def on_cat_filter(self, cat: str):
+        self.filter_cat = cat
+        self.apply_filters()
+
+    def apply_filters(self):
+        term = self.search_term
+        first_match = None
         for r in range(self.table.rowCount()):
-            show = (cat == '全部') or (self.chapter_infos[r].category == cat)
-            self.table.setRowHidden(r, not show)
+            info = self.chapter_infos[r]
+            # Tier 1: existing heading level
+            if self.filter_level == '全部':
+                ok_level = True
+            else:
+                ok_level = (f"H{info.current_level}" == self.filter_level)
+            # Tier 2: category
+            if self.filter_cat == '全部':
+                ok_cat = True
+            else:
+                ok_cat = (info.category == self.filter_cat)
+            # Search by chapter title / original text
+            if term:
+                haystack = (info.text + ' ' + info.original_text).lower()
+                ok_term = term in haystack
+            else:
+                ok_term = True
+            visible = ok_level and ok_cat and ok_term
+            self.table.setRowHidden(r, not visible)
+            if visible and first_match is None:
+                first_match = r
+        if first_match is not None:
+            self.table.scrollToItem(self.table.item(first_match, 2))
+
+    def on_search(self, text: str):
+        self.search_term = text.strip().lower()
+        self.apply_filters()
+
+    def keyPressEvent(self, event):
+        if (event.modifiers() & Qt.KeyboardModifier.ControlModifier
+                and event.key() == Qt.Key.Key_F):
+            self.search_edit.setFocus()
+            self.search_edit.selectAll()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def refresh_from_editor(self):
+        """Re-read the main editor; only reload if its text changed."""
+        if not isinstance(self.mw, MainWindow):
+            return
+        text = self.mw.editor.toPlainText()
+        if text == self._loaded_text:
+            return
+        self._loaded_text = text
+        # Restore filter selections before reloading rows
+        lvl = self.filter_level
+        cat = self.filter_cat
+        self.load_chapters(text)
+        self.filter_level = lvl
+        self.filter_cat = cat
+        self.apply_filters()
 
     def on_row_clicked(self, row: int, column: int):
-        # Ignore clicks on the level combo column (column 3)
-        if column == 3:
+        # Ignore clicks on the level combo (col 3) and preview (col 4)
+        if column in (3, 4):
             return
         info = self.chapter_infos[row]
         info.checked = not info.checked
@@ -241,23 +380,38 @@ class ChapterDialog(QDialog):
             top = self.table.rowViewportPosition(r)
             row_rect = QRect(0, top, self.table.viewport().width(), self.table.rowHeight(r))
             if rect.intersects(row_rect):
-                self.chapter_infos[r].checked = True
+                info = self.chapter_infos[r]
+                info.checked = not info.checked
                 self.refresh_row(r)
 
     def locate_in_editor(self, row: int):
         info = self.chapter_infos[row]
-        mw = self.parent()
+        mw = self.mw
         if not isinstance(mw, MainWindow):
             return
-        doc = mw.editor.document()
-        block = doc.findBlockByLineNumber(info.line_num - 1)
-        if not block.isValid():
+        editor = mw.editor
+        doc = editor.document()
+        target = info.text.strip()
+        if not target:
             return
-        cursor = mw.editor.textCursor()
-        cursor.setPosition(block.position())
-        cursor.select(QTextCursor.SelectionType.LineUnderCursor)
-        mw.editor.setTextCursor(cursor)
-        mw.editor.setFocus()
+        # Locate by the actual heading text (robust against line-number drift).
+        # Start the search from the recorded line, fall back to the whole doc.
+        start_pos = 0
+        hint = doc.findBlockByLineNumber(max(info.line_num - 1, 0))
+        if hint.isValid():
+            start_pos = hint.position()
+        start_cursor = QTextCursor(doc)
+        start_cursor.setPosition(start_pos)
+        found = doc.find(target, start_cursor, QTextDocument.FindFlag(0))
+        if found.isNull():
+            found = doc.find(target, QTextCursor(doc), QTextDocument.FindFlag(0))
+        if found.isNull():
+            mw.status.showMessage(f"未找到：{info.text}")
+            return
+        found.select(QTextCursor.SelectionType.LineUnderCursor)
+        editor.setTextCursor(found)
+        editor.ensureCursorVisible()
+        editor.setFocus()
         mw.raise_()
         mw.activateWindow()
         mw.status.showMessage(f"已定位到第 {info.line_num} 行：{info.text}")
@@ -271,7 +425,7 @@ class ChapterDialog(QDialog):
         sel_item.setText('✓' if info.checked else '')
         sel_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         bg = QColor('#C8E6C9') if info.checked else QColor('#FFFFFF')
-        for c in (0, 1, 2):
+        for c in (0, 1, 2, 4):
             it = self.table.item(row, c)
             if it:
                 it.setBackground(bg)
@@ -288,7 +442,28 @@ class ChapterDialog(QDialog):
         for r in range(self.table.rowCount()):
             combo = self.table.cellWidget(r, 3)
             if isinstance(combo, QComboBox) and self.chapter_infos[r].checked:
-                combo.setCurrentIndex(lvl - 1)
+                combo.setCurrentIndex(lvl)
+
+    def _preview_text(self, text: str, level: int) -> str:
+        if level and level > 0:
+            return ('#' * level) + ' ' + text
+        return text
+
+    def refresh_preview(self, row: int):
+        info = self.chapter_infos[row]
+        combo = self.table.cellWidget(row, 3)
+        lvl = combo.currentData() if isinstance(combo, QComboBox) else info.level
+        info.level = lvl
+        item = self.table.item(row, 4)
+        if item is None:
+            item = QTableWidgetItem()
+            self.table.setItem(row, 4, item)
+        item.setText(self._preview_text(info.text, lvl))
+        item.setBackground(QColor('#C8E6C9') if info.checked else QColor('#FFFFFF'))
+
+    def on_level_changed(self, row: int):
+        self.refresh_preview(row)
+        self.refresh_row(row)
 
     @staticmethod
     def analyze_line(s: str):
@@ -314,36 +489,46 @@ class ChapterDialog(QDialog):
         return None
 
     def load_chapters(self, text: str):
+        self._loaded_text = text
         self.chapter_infos = []
         lines = text.splitlines()
 
         for line_num, line in enumerate(lines, 1):
             stripped = line.lstrip()
-            if stripped.startswith('#'):
+            if not stripped:
                 continue
-            res = self.analyze_line(stripped)
+            # Existing heading level: count leading '#'
+            m = re.match(r'^(#+)\s*(.*)$', stripped)
+            if m:
+                current_level = len(m.group(1))
+                content = m.group(2)
+            else:
+                current_level = 0
+                content = stripped
+            res = self.analyze_line(content)
             if not res:
                 continue
-            cat, lvl = res
+            cat, suggested = res
             # Accuracy filters: headings are short and not full sentences
-            if len(stripped) > 50:
+            if len(content) > 50:
                 continue
-            if any(p in stripped for p in '。！？；：'):
+            if any(p in content for p in '。！？；：'):
                 continue
-            if re.search(r'\d+年|\d+月|\d+日|\d+倍|%', stripped):
+            if re.search(r'\d+年|\d+月|\d+日|\d+倍|%', content):
                 continue
-            info = ChapterInfo(stripped, line_num)
+            # Level column reflects the ORIGINAL line: H0 if no #, else # count.
+            info = ChapterInfo(content, line_num)
+            info.original_text = stripped
             info.category = cat
-            info.level = lvl
+            info.current_level = current_level
+            info.level = current_level
+            info.checked = False
             self.chapter_infos.append(info)
-
-        # Group by category, then by line number
-        order = {'篇/卷/部': 0, '章': 1, '节/课': 2, '序号': 3}
-        self.chapter_infos.sort(key=lambda c: (order.get(c.category, 9), c.line_num))
 
         self.table.setRowCount(len(self.chapter_infos))
         for r, info in enumerate(self.chapter_infos):
             self._add_row(r, info)
+        self.apply_filters()
 
     def _add_row(self, row: int, info: ChapterInfo):
         sel_item = QTableWidgetItem('')
@@ -354,27 +539,27 @@ class ChapterDialog(QDialog):
         cat_item.setForeground(QColor("#2E7D32"))
         self.table.setItem(row, 1, cat_item)
 
-        text_item = QTableWidgetItem(info.text)
+        text_item = QTableWidgetItem(info.original_text)
         text_item.setForeground(QColor("#2E7D32"))
         self.table.setItem(row, 2, text_item)
 
         combo = QComboBox()
-        for i in range(1, 7):
+        for i in range(0, 7):
             combo.addItem(f"H{i}", i)
-        combo.setCurrentIndex(info.level - 1)
+        combo.setCurrentIndex(info.level)
+        combo.currentIndexChanged.connect(lambda _=False, r=row: self.on_level_changed(r))
         self.table.setCellWidget(row, 3, combo)
 
         self.refresh_row(row)
+        self.refresh_preview(row)
 
-    def get_selected_chapters(self) -> List[Tuple[int, int]]:
-        """Return list of (line_number, heading_level) for selected rows."""
+    def get_selected_chapters(self):
+        """Rows to apply: those explicitly checked, OR whose level was changed
+        from the original (so editing the 级别 column alone takes effect)."""
         result = []
-        for r in range(self.table.rowCount()):
-            info = self.chapter_infos[r]
-            if info.checked:
-                combo = self.table.cellWidget(r, 3)
-                lvl = combo.currentData() if isinstance(combo, QComboBox) else info.level
-                result.append((info.line_num, lvl))
+        for info in self.chapter_infos:
+            if info.checked or info.level != info.current_level:
+                result.append(info)
         return result
 
 
@@ -430,46 +615,51 @@ class DropBox(QWidget):
 
 class DuplicateDialog(QDialog):
     def __init__(self, parent=None):
-        super().__init__(parent)
+        super().__init__(None)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMinimizeButtonHint | Qt.WindowType.WindowMaximizeButtonHint | Qt.WindowType.WindowSystemMenuHint)
         self.setWindowTitle("查找重复内容")
+        self.setStyleSheet(GREEN_THEME)
         self.resize(1000, 640)
         self.file1: Optional[str] = None
         self.file2: Optional[str] = None
+        self.raw1 = ""
+        self.raw2 = ""
         self.setup_ui()
 
     def setup_ui(self):
         layout = QVBoxLayout(self)
 
-        hint = QLabel("分别拖入或选择两个文本文件（支持 .md / .txt 等格式），"
-                      "两个文件中都出现的行会高亮显示。对比后可直接在框内编辑："
-                      "双击可整段选中；左键拖拽逐字框选；右键拖拽整段框选；"
-                      "按 Delete 删除，用下方按钮保存或另存为。")
-        hint.setStyleSheet("color: #2E7D32;")
-        layout.addWidget(hint)
+        top_bar = QHBoxLayout()
+        find_btn = QToolButton()
+        find_btn.setText("🔍")
+        find_btn.setToolTip("查找 / 替换（也可在文本框内按 Ctrl+F / Ctrl+H）")
+        find_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        find_menu = QMenu(find_btn)
+        fa = QAction("查找", find_menu); fa.triggered.connect(lambda: self._open_find(False)); find_menu.addAction(fa)
+        fr = QAction("替换", find_menu); fr.triggered.connect(lambda: self._open_find(True)); find_menu.addAction(fr)
+        find_btn.setMenu(find_menu)
+        top_bar.addStretch(1)
+        top_bar.addWidget(find_btn)
+        layout.addLayout(top_bar)
 
-        sel_layout = QHBoxLayout()
-
-        p1 = QGroupBox("文件一")
-        p1_layout = QVBoxLayout(p1)
-        self.drop1 = DropBox()
-        self.drop1.fileDropped.connect(lambda p: self.set_file(1, p))
-        p1_layout.addWidget(self.drop1)
+        # File selection bar: drop files directly onto the text boxes below,
+        # or use these buttons. No separate drop area / paste button needed.
+        file_bar = QHBoxLayout()
+        self.file1_label = QLabel("文件一：未导入（保存将新建）")
+        self.file2_label = QLabel("文件二：未导入（保存将新建）")
         btn1 = QPushButton("选择文件一")
         btn1.clicked.connect(lambda: self.choose_file(1))
-        p1_layout.addWidget(btn1)
-
-        p2 = QGroupBox("文件二")
-        p2_layout = QVBoxLayout(p2)
-        self.drop2 = DropBox()
-        self.drop2.fileDropped.connect(lambda p: self.set_file(2, p))
-        p2_layout.addWidget(self.drop2)
         btn2 = QPushButton("选择文件二")
         btn2.clicked.connect(lambda: self.choose_file(2))
-        p2_layout.addWidget(btn2)
-
-        sel_layout.addWidget(p1)
-        sel_layout.addWidget(p2)
-        layout.addLayout(sel_layout)
+        g1 = QHBoxLayout()
+        g1.addWidget(btn1)
+        g1.addWidget(self.file1_label, 1)
+        g2 = QHBoxLayout()
+        g2.addWidget(btn2)
+        g2.addWidget(self.file2_label, 1)
+        file_bar.addLayout(g1)
+        file_bar.addLayout(g2)
+        layout.addLayout(file_bar)
 
         compare_btn = QPushButton("开始对比")
         compare_btn.setStyleSheet(
@@ -478,11 +668,17 @@ class DuplicateDialog(QDialog):
         layout.addWidget(compare_btn)
 
         self.result = QSplitter(Qt.Orientation.Horizontal)
-        self.text1 = CompareTextEdit()
-        self.text2 = CompareTextEdit()
+        self.text1 = CompareTextEdit(panel_index=1)
+        self.text2 = CompareTextEdit(panel_index=2)
+        self.text1.dialog = self
+        self.text2.dialog = self
         self.result.addWidget(self.text1)
         self.result.addWidget(self.text2)
         layout.addWidget(self.result, 1)
+
+        self._active_editor = self.text1
+        self.text1.installEventFilter(self)
+        self.text2.installEventFilter(self)
 
         save_layout = QHBoxLayout()
         save1 = QPushButton("保存文件一")
@@ -500,33 +696,67 @@ class DuplicateDialog(QDialog):
         save_layout.addWidget(save_as2)
         layout.addLayout(save_layout)
 
+        hint = QLabel("可直接在两侧文本框中编辑、把文件拖到文本框上、或 Ctrl+V 粘贴（支持 .md / .txt 等格式）；"
+                      "两个文本中都出现的行会高亮显示。对比后可直接在框内编辑："
+                      "双击可整段选中；左键拖拽逐字框选；右键拖拽整段框选；"
+                      "按 Delete 删除，用下方按钮保存各自文件（未导入文件时保存将新建）或另存为。")
+        hint.setStyleSheet("color: #2E7D32; padding: 4px;")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
     def choose_file(self, which: int):
         path, _ = QFileDialog.getOpenFileName(self, f"选择文件 {which}", "", TEXT_FILTER)
         if path:
             self.set_file(which, path)
 
     def set_file(self, which: int, path: str):
-        if which == 1:
-            self.file1 = path
-            self.drop1.set_text(f"已选择:\n{os.path.basename(path)}")
-        else:
-            self.file2 = path
-            self.drop2.set_text(f"已选择:\n{os.path.basename(path)}")
-
-    def compare(self):
-        if not self.file1 or not self.file2:
-            QMessageBox.information(self, "提示", "请先选择两个文件。")
-            return
-        if self.file1 == self.file2:
-            QMessageBox.information(self, "提示", "两个文件相同，无法对比。")
-            return
         try:
-            with open(self.file1, 'r', encoding='utf-8') as f:
-                t1 = f.read()
-            with open(self.file2, 'r', encoding='utf-8') as f:
-                t2 = f.read()
+            with open(path, 'r', encoding='utf-8') as f:
+                content = f.read()
         except Exception as e:
             QMessageBox.critical(self, "错误", f"读取失败:\n{e}")
+            return
+        if which == 1:
+            self.file1 = path
+            self.raw1 = content
+            self.text1.setPlainText(content)
+            self.file1_label.setText(f"文件一：{os.path.basename(path)}")
+        else:
+            self.file2 = path
+            self.raw2 = content
+            self.text2.setPlainText(content)
+            self.file2_label.setText(f"文件二：{os.path.basename(path)}")
+
+    def _open_find(self, replace_mode: bool):
+        editor = self.focusWidget()
+        if not isinstance(editor, QTextEdit):
+            editor = getattr(self, '_active_editor', self.text1)
+        launch_find_replace(editor, self, replace_mode)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.FocusIn and isinstance(obj, QTextEdit):
+            self._active_editor = obj
+        return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event):
+        if (event.modifiers() & Qt.KeyboardModifier.ControlModifier
+                and event.key() in (Qt.Key.Key_F, Qt.Key.Key_H)):
+            self._open_find(event.key() == Qt.Key.Key_H)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def compare(self):
+        t1 = self.raw1 if self.raw1 else self.text1.toPlainText()
+        t2 = self.raw2 if self.raw2 else self.text2.toPlainText()
+        if not t1.strip():
+            QMessageBox.information(self, "提示", "请先提供文件一（选择文件或粘贴文本）。")
+            return
+        if not t2.strip():
+            QMessageBox.information(self, "提示", "请先提供文件二（选择文件或粘贴文本）。")
+            return
+        if self.file1 and self.file2 and self.file1 == self.file2:
+            QMessageBox.information(self, "提示", "两个文件相同，无法对比。")
             return
         self.show_diff(t1, t2)
 
@@ -555,12 +785,17 @@ class DuplicateDialog(QDialog):
         text_edit = self.text1 if which == 1 else self.text2
         path = self.file1 if which == 1 else self.file2
         if not path:
-            QMessageBox.information(
-                self, "提示",
-                f"尚未选择文件 {which}，无法覆盖保存。请使用「另存为」。")
-            return
+            path, _ = QFileDialog.getSaveFileName(self, f"保存 文件 {which}", "", TEXT_FILTER)
+            if not path:
+                return
+            if which == 1:
+                self.file1 = path
+                self.file1_label.setText(f"文件一：{os.path.basename(path)}")
+            else:
+                self.file2 = path
+                self.file2_label.setText(f"文件二：{os.path.basename(path)}")
         if QMessageBox.question(
-                self, "确认覆盖", f"确定覆盖保存到:\n{path} ?",
+                self, "确认保存", f"确定保存到:\n{path} ?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         ) != QMessageBox.StandardButton.Yes:
             return
@@ -586,15 +821,50 @@ class CompareTextEdit(QTextEdit):
     """Text edit where double-click selects the whole paragraph, left-drag draws a
     character-level rubber-band, and right-drag draws a rubber-band that snaps to
     whole paragraphs it sweeps over."""
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, panel_index=0):
         super().__init__(parent)
-        self._rubber = QRubberBand(QRubberBand.Shape.Rectangle, self)
+        self.panel_index = panel_index
+        self.dialog = None
+        self.setAcceptDrops(True)
+        self._rubber = QRubberBand(QRubberBand.Shape.Rectangle, self.viewport())
         self._selecting = False
         self._start = QPoint()
         self._button = None
         self._suppress_menu = False
 
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            for u in event.mimeData().urls():
+                if u.toLocalFile().lower().endswith(TEXT_EXTS):
+                    event.acceptProposedAction()
+                    return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            for u in event.mimeData().urls():
+                if u.toLocalFile().lower().endswith(TEXT_EXTS):
+                    event.acceptProposedAction()
+                    return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        if event.mimeData().hasUrls():
+            for u in event.mimeData().urls():
+                path = u.toLocalFile()
+                if path.lower().endswith(TEXT_EXTS):
+                    if self.dialog is not None:
+                        self.dialog.set_file(self.panel_index, path)
+                    event.acceptProposedAction()
+                    return
+        super().dropEvent(event)
+
     def mousePressEvent(self, event):
+        if self._selecting:
+            # A drag is already in progress; don't start a second one (avoids
+            # left+right button overlap crashes).
+            super().mousePressEvent(event)
+            return
         if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
             self._selecting = True
             self._button = event.button()
@@ -641,57 +911,73 @@ class CompareTextEdit(QTextEdit):
 
     def _select_under_rect(self, rect: QRect):
         doc = self.document()
-        rect_vp = rect.translated(self.viewport().pos())
         first = last = None
         block = doc.firstBlock()
         while block.isValid():
             br = self.cursorRect(QTextCursor(block))
-            if first is None and br.top() > rect_vp.bottom():
+            if first is None and br.top() > rect.bottom():
                 break
-            if rect_vp.bottom() >= br.top() and rect_vp.top() <= br.bottom():
+            if rect.bottom() >= br.top() and rect.top() <= br.bottom():
                 start = block.position()
                 end = block.position() + block.length()
                 for i in range(start, end):
                     ccur = QTextCursor(doc)
                     ccur.setPosition(i)
-                    if rect_vp.intersects(self.cursorRect(ccur)):
+                    if rect.intersects(self.cursorRect(ccur)):
                         if first is None:
                             first = i
                         last = i
             block = block.next()
         if first is not None and last is not None:
             cur = self.textCursor()
+            end = last + 1
+            if end >= self.document().characterCount():
+                end = last
             cur.setPosition(first)
-            cur.setPosition(last + 1, QTextCursor.MoveMode.KeepAnchor)
+            cur.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
             self.setTextCursor(cur)
 
     def _select_whole_blocks_under_rect(self, rect: QRect):
         doc = self.document()
-        rect_vp = rect.translated(self.viewport().pos())
         first = last = None
         block = doc.firstBlock()
         while block.isValid():
-            br = self.cursorRect(QTextCursor(block))
-            if first is None and br.top() > rect_vp.bottom():
+            # Full block rectangle (including wrapped lines) so touching any
+            # part of a paragraph selects the whole paragraph. cursorRect() is
+            # already in viewport coordinates, so no extra offset is needed.
+            top = self.cursorRect(QTextCursor(block)).top()
+            end_c = QTextCursor(block)
+            end_c.setPosition(block.position() + block.length() - 1)
+            bottom = self.cursorRect(end_c).bottom()
+            if first is None and top > rect.bottom():
                 break
-            if rect_vp.bottom() >= br.top() and rect_vp.top() <= br.bottom():
+            if rect.bottom() >= top and rect.top() <= bottom:
                 bstart = block.position()
-                bend = block.position() + block.length()
+                bend = block.position() + block.length() - 1
                 if first is None:
                     first = bstart
                 last = bend
             block = block.next()
-        if first is not None and last is not None:
-            cur = self.textCursor()
+        if first is None or last is None:
+            return
+        cur = self.textCursor()
+        # If the swept region overlaps the current (left-drag) selection,
+        # right-drag cancels it; otherwise right-drag selects the blocks.
+        if (cur.hasSelection() and cur.selectionStart() <= last
+                and cur.selectionEnd() >= first):
+            cur.setPosition(first)
+        else:
             cur.setPosition(first)
             cur.setPosition(last, QTextCursor.MoveMode.KeepAnchor)
-            self.setTextCursor(cur)
+        self.setTextCursor(cur)
 
 
 class MergeDialog(QDialog):
     def __init__(self, parent=None):
-        super().__init__(parent)
+        super().__init__(None)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMinimizeButtonHint | Qt.WindowType.WindowMaximizeButtonHint | Qt.WindowType.WindowSystemMenuHint)
         self.setWindowTitle("合并 Markdown 文档")
+        self.setStyleSheet(GREEN_THEME)
         self.resize(600, 400)
         self.files = []
         self.setAcceptDrops(True)  # Enable drag drop
@@ -795,10 +1081,15 @@ class MergeDialog(QDialog):
 
 
 class MarkdownTextEdit(QTextEdit):
-    """QTextEdit that imports .md files on drop instead of inserting the filename."""
+    """QTextEdit that imports text files on drop, and supports right-drag
+    rubber-band selection that snaps to whole paragraphs."""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.main_window = parent  # type: Optional[MainWindow]
+        self._rubber = QRubberBand(QRubberBand.Shape.Rectangle, self.viewport())
+        self._selecting = False
+        self._start = QPoint()
+        self._suppress_menu = False
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
@@ -827,14 +1118,117 @@ class MarkdownTextEdit(QTextEdit):
                     return
         super().dropEvent(event)
 
+    def mousePressEvent(self, event):
+        if self._selecting:
+            super().mousePressEvent(event)
+            return
+        if event.button() == Qt.MouseButton.RightButton:
+            self._selecting = True
+            self._start = event.pos()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._selecting:
+            if not self._rubber.isVisible():
+                if (event.pos() - self._start).manhattanLength() > 4:
+                    self._rubber.setGeometry(QRect(self._start, QSize()))
+                    self._rubber.show()
+            if self._rubber.isVisible():
+                self._rubber.setGeometry(QRect(self._start, event.pos()).normalized())
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._selecting:
+            self._selecting = False
+            if self._rubber.isVisible():
+                self._rubber.hide()
+                rect = QRect(self._start, event.pos()).normalized()
+                self._suppress_menu = True
+                self._select_whole_blocks_under_rect(rect)
+                return
+            return
+        super().mouseReleaseEvent(event)
+
+    def contextMenuEvent(self, event):
+        if self._suppress_menu:
+            self._suppress_menu = False
+            event.ignore()
+            return
+        super().contextMenuEvent(event)
+
+    def _select_whole_blocks_under_rect(self, rect: QRect):
+        doc = self.document()
+        first = last = None
+        block = doc.firstBlock()
+        while block.isValid():
+            # Full block rectangle (including wrapped lines) so touching any
+            # part of a paragraph selects the whole paragraph. cursorRect() is
+            # already in viewport coordinates, so no extra offset is needed.
+            top = self.cursorRect(QTextCursor(block)).top()
+            end_c = QTextCursor(block)
+            end_c.setPosition(block.position() + block.length() - 1)
+            bottom = self.cursorRect(end_c).bottom()
+            if first is None and top > rect.bottom():
+                break
+            if rect.bottom() >= top and rect.top() <= bottom:
+                bstart = block.position()
+                bend = block.position() + block.length() - 1
+                if first is None:
+                    first = bstart
+                last = bend
+            block = block.next()
+        if first is None or last is None:
+            return
+        cur = self.textCursor()
+        # If the swept region overlaps the current (left-drag) selection,
+        # right-drag cancels it; otherwise right-drag selects the blocks.
+        if (cur.hasSelection() and cur.selectionStart() <= last
+                and cur.selectionEnd() >= first):
+            cur.setPosition(first)
+        else:
+            cur.setPosition(first)
+            cur.setPosition(last, QTextCursor.MoveMode.KeepAnchor)
+        self.setTextCursor(cur)
+
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.current_file: Optional[str] = None
+        self._suppress_geo_save = True
         self.setup_ui()
         self.apply_theme()
-    
+        geo = load_window_geometry()
+        if geo:
+            self.restoreGeometry(QByteArray.fromHex(geo.encode("utf-8")))
+        self._suppress_geo_save = False
+
+    def _save_geometry(self):
+        hex_str = bytes(self.saveGeometry().toHex()).decode("ascii")
+        save_window_geometry(hex_str)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not self._suppress_geo_save:
+            self._save_geometry()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if not self._suppress_geo_save:
+            self._save_geometry()
+
+    def restore_default_size(self):
+        self._suppress_geo_save = True
+        self.resize(1000, 700)
+        screen = self.screen().availableGeometry()
+        self.move((screen.width() - self.width()) // 2,
+                  (screen.height() - self.height()) // 2)
+        self._suppress_geo_save = False
+        clear_window_geometry()
+
     def setup_ui(self):
         self.setWindowTitle("Markdown 编辑器")
         self.resize(1000, 700)
@@ -850,7 +1244,7 @@ class MainWindow(QMainWindow):
         
         self.editor = MarkdownTextEdit(self)
         self.editor.setFont(QFont("Consolas", 11))
-        self.editor.setPlaceholderText("拖拽 .md / .txt 等文本文件到这里，或使用工具栏按钮操作...")
+        self.editor.setPlaceholderText("拖拽 .md / .txt 等文本文件到这里，或使用工具栏按钮操作...（右键拖拽可整段框选）")
         self.highlighter = MarkdownHighlighter(self.editor.document())
         layout.addWidget(self.editor)
         
@@ -863,20 +1257,13 @@ class MainWindow(QMainWindow):
         toolbar.setMovable(False)
         parent_layout.addWidget(toolbar)
         
-        actions = [
-            ("新建文档", "清空当前内容，开始新文档", self.new_document),
-            ("清除标题", "移除所有 # 标题标记", self.clear_headings),
-            ("识别章节", "自动查找「第x章/第x节」并标记", self.detect_chapters),
-        ]
+        # Group 1: 清除标题 紧挨 添加标题
+        clear_btn = QPushButton("清除标题")
+        clear_btn.setToolTip("移除所有 # 标题标记")
+        clear_btn.clicked.connect(self.clear_headings)
+        toolbar.addWidget(clear_btn)
         
-        for text, tip, slot in actions:
-            btn = QPushButton(text)
-            btn.setToolTip(tip)
-            btn.clicked.connect(slot)
-            toolbar.addWidget(btn)
-        
-        toolbar.addSeparator()
-        
+
         # "添加标题" dropdown menu (H0 clears, H1-H6 set level)
         heading_btn = QToolButton()
         heading_btn.setText("添加标题 ▾")
@@ -892,20 +1279,50 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(heading_btn)
         
         toolbar.addSeparator()
-        
-        for text, tip, slot in [
-            ("合并文档", "合并多个 MD 文件，图片统一到 assets", self.merge_documents),
-            ("查找重复", "两个文件左右对比高亮重复内容", self.find_duplicates),
-        ]:
-            btn = QPushButton(text)
-            btn.setToolTip(tip)
-            btn.clicked.connect(slot)
-            toolbar.addWidget(btn)
+
+        # Group 2: 识别章节 + 查找重复 + 放大镜 紧挨在一起
+        chapter_btn = QPushButton("识别章节")
+        chapter_btn.setToolTip("自动查找「第x章/第x节」并标记")
+        chapter_btn.clicked.connect(self.detect_chapters)
+        toolbar.addWidget(chapter_btn)
+
+        dup_btn = QPushButton("查找重复")
+        dup_btn.setToolTip("两个文件左右对比高亮重复内容")
+        dup_btn.clicked.connect(self.find_duplicates)
+        toolbar.addWidget(dup_btn)
+
+        # Magnifier button with a dropdown for Find / Replace (Notepad-like)
+        find_btn = QToolButton()
+        find_btn.setText("🔍")
+        find_btn.setToolTip("查找 / 替换")
+        find_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        find_menu = QMenu(find_btn)
+        act_find = QAction("查找", find_menu)
+        act_find.triggered.connect(lambda: self.open_find_replace(False))
+        find_menu.addAction(act_find)
+        act_rep = QAction("替换", find_menu)
+        act_rep.triggered.connect(lambda: self.open_find_replace(True))
+        find_menu.addAction(act_rep)
+        find_btn.setMenu(find_menu)
+        toolbar.addWidget(find_btn)
+
+        toolbar.addSeparator()
+
+        # 合并文档
+        merge_btn = QPushButton("合并文档")
+        merge_btn.setToolTip("合并多个 MD 文件，图片统一到 assets")
+        merge_btn.clicked.connect(self.merge_documents)
+        toolbar.addWidget(merge_btn)
     
-    def create_menu(self):
+    def         create_menu(self):
         menubar = self.menuBar()
-        
+
         file_menu = menubar.addMenu("文件(&F)")
+
+        settings_menu = menubar.addMenu("设置(&O)")
+        reset_size_action = QAction("恢复窗口尺寸", self)
+        reset_size_action.triggered.connect(self.restore_default_size)
+        settings_menu.addAction(reset_size_action)
         
         new_action = QAction("新建(&N)", self)
         new_action.setShortcut(QKeySequence.StandardKey.New)
@@ -940,25 +1357,7 @@ class MainWindow(QMainWindow):
         self.status.showMessage("就绪")
     
     def apply_theme(self):
-        self.setStyleSheet("""
-            QMainWindow { background-color: #E8F5E9; }
-            QToolBar { background-color: #F1F8E9; border: none; spacing: 4px; padding: 4px; }
-            QPushButton {
-                background-color: #FFFFFF; border: 1px solid #A5D6A7;
-                border-radius: 4px; padding: 6px 12px; color: #2E7D32;
-            }
-            QPushButton:hover { background-color: #C8E6C9; }
-            QPushButton:pressed { background-color: #81C784; }
-            QPushButton:checked { background-color: #4CAF50; color: white; }
-            QTextEdit { background-color: #FFFFFF; border: 1px solid #A5D6A7; border-radius: 4px; }
-            QMenuBar { background-color: #F1F8E9; color: #2E7D32; }
-            QMenuBar::item:selected { background-color: #C8E6C9; }
-            QMenu { background-color: #FFFFFF; border: 1px solid #A5D6A7; }
-            QMenu::item:selected { background-color: #C8E6C9; }
-            QStatusBar { background-color: #F1F8E9; color: #2E7D32; }
-            QListWidget { background-color: #FFFFFF; border: 1px solid #A5D6A7; }
-            QDialog { background-color: #E8F5E9; }
-        """)
+        self.setStyleSheet(GREEN_THEME)
     
     def dragEnterEvent(self, event: QDragEnterEvent):
         if event.mimeData().hasUrls():
@@ -1055,6 +1454,7 @@ class MainWindow(QMainWindow):
     def detect_chapters(self):
         text = self.editor.toPlainText()
         dialog = ChapterDialog(self)
+        self._chapter_dlg = dialog
         dialog.load_chapters(text)
         # Non-modal: keep main window usable so "定位原文" can show it
         dialog.accepted.connect(
@@ -1063,29 +1463,32 @@ class MainWindow(QMainWindow):
         dialog.show()
 
     def _apply_chapter_dialog(self, dialog: "ChapterDialog", text: str):
-        selected = dialog.get_selected_chapters()
-        self.apply_chapter_markings(text, selected)
-        self.status.showMessage(f"已应用 {len(selected)} 个章节标记")
+        infos = dialog.get_selected_chapters()
+        if not infos:
+            self.status.showMessage("未选择任何章节")
+            return
+        items = [(info.text, info.level) for info in infos]
+        self.apply_chapter_markings(self.editor.toPlainText(), items)
+        self.status.showMessage(f"已应用 {len(items)} 个章节标记")
     
-    def apply_chapter_markings(self, original_text: str, selected: List[Tuple[int, int]]):
-        """Apply heading markings: prepend '#'*level to each selected line."""
-        lines = original_text.splitlines()
-        mods = {}  # idx -> new_line
-        for line_num, level in selected:
-            idx = line_num - 1
-            if 0 <= idx < len(lines):
-                line = lines[idx]
-                stripped = line.lstrip()
-                leading = ' ' * (len(line) - len(stripped))
-                content = stripped
-                if content.startswith('#'):
-                    content = re.sub(r'^#+\s*', '', content)  # strip existing #
-                mods[idx] = f"{leading}{'#' * level} {content}"
-
+    def apply_chapter_markings(self, current_text: str, items):
+        """Apply heading markings against the CURRENT editor text by matching each
+        item's content (robust to lines added/removed after the dialog opened).
+        items: list of (content_without_hash, level)."""
+        lines = current_text.splitlines()
         new_lines = list(lines)
-        for idx, new_line in mods.items():
-            new_lines[idx] = new_line
-
+        for content, level in items:
+            for i, line in enumerate(lines):
+                stripped = line.lstrip()
+                m = re.match(r'^#+\s*(.*)$', stripped)
+                base = m.group(1) if m else stripped
+                if base == content:
+                    leading = ' ' * (len(line) - len(stripped))
+                    if level and level > 0:
+                        new_lines[i] = f"{leading}{'#' * level} {content}"
+                    else:
+                        new_lines[i] = f"{leading}{content}"
+                    break
         self.editor.setPlainText('\n'.join(new_lines))
     
     def add_heading(self, level: int):
@@ -1122,7 +1525,7 @@ class MainWindow(QMainWindow):
             self.status.showMessage(f"已设为 H{level} 标题")
     
     def merge_documents(self):
-        dialog = MergeDialog(self)
+        dialog = MergeDialog()
         if dialog.exec() == QDialog.DialogCode.Accepted:
             files = dialog.get_files()
             if not files:
@@ -1194,8 +1597,159 @@ class MainWindow(QMainWindow):
             f.write('\n'.join(merged_content))
     
     def find_duplicates(self):
-        dialog = DuplicateDialog(self)
+        dialog = DuplicateDialog()
         dialog.exec()
+
+    def open_find_replace(self, replace_mode=False):
+        launch_find_replace(self.editor, self, replace_mode)
+
+    def keyPressEvent(self, event):
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            key = event.key()
+            if key == Qt.Key.Key_F:
+                self.open_find_replace(False)
+                event.accept()
+                return
+            if key == Qt.Key.Key_H:
+                self.open_find_replace(True)
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+
+class FindReplaceDialog(QDialog):
+    """Find / Replace dialog for the main editor, similar to Notepad."""
+    def __init__(self, editor, parent=None, replace_mode=False):
+        super().__init__(None)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMinimizeButtonHint | Qt.WindowType.WindowMaximizeButtonHint | Qt.WindowType.WindowSystemMenuHint)
+        self.editor = editor
+        self.setWindowTitle("查找" if not replace_mode else "查找和替换")
+        self.setStyleSheet(GREEN_THEME)
+        self.resize(440, 180)
+        layout = QVBoxLayout(self)
+
+        h1 = QHBoxLayout()
+        h1.addWidget(QLabel("查找内容:"))
+        self.find_edit = QLineEdit()
+        h1.addWidget(self.find_edit)
+        layout.addLayout(h1)
+
+        self.replace_edit = QLineEdit()
+        if replace_mode:
+            h2 = QHBoxLayout()
+            h2.addWidget(QLabel("替换为:"))
+            h2.addWidget(self.replace_edit)
+            layout.addLayout(h2)
+
+        opt = QHBoxLayout()
+        self.case_cb = QCheckBox("区分大小写")
+        opt.addWidget(self.case_cb)
+        layout.addLayout(opt)
+
+        btn = QHBoxLayout()
+        prev_btn = QPushButton("查找上一个")
+        prev_btn.clicked.connect(self.find_prev)
+        btn.addWidget(prev_btn)
+        find_btn = QPushButton("查找下一个")
+        find_btn.clicked.connect(self.find_next)
+        btn.addWidget(find_btn)
+        if replace_mode:
+            rep_btn = QPushButton("替换")
+            rep_btn.clicked.connect(self.replace_one)
+            btn.addWidget(rep_btn)
+            all_btn = QPushButton("全部替换")
+            all_btn.clicked.connect(self.replace_all)
+            btn.addWidget(all_btn)
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.close)
+        btn.addWidget(close_btn)
+        layout.addLayout(btn)
+
+        self.find_edit.setFocus()
+        self.find_edit.returnPressed.connect(self.find_next)
+
+    def _flags(self):
+        f = QTextDocument.FindFlag(0)
+        if self.case_cb.isChecked():
+            f |= QTextDocument.FindFlag.FindCaseSensitively
+        return f
+
+    def find_next(self):
+        text = self.find_edit.text()
+        if not text:
+            return
+        doc = self.editor.document()
+        cur = self.editor.textCursor()
+        if cur.hasSelection():
+            cur.setPosition(cur.selectionEnd())
+        found = doc.find(text, cur, self._flags())
+        if found.isNull():
+            found = doc.find(text, QTextCursor(doc), self._flags())
+        if found.isNull():
+            QMessageBox.information(self, "查找", "找不到匹配的文本。")
+            return
+        self.editor.setTextCursor(found)
+        self.editor.ensureCursorVisible()
+
+    def find_prev(self):
+        text = self.find_edit.text()
+        if not text:
+            return
+        doc = self.editor.document()
+        cur = self.editor.textCursor()
+        if cur.hasSelection():
+            cur.setPosition(cur.selectionStart())
+        found = doc.find(text, cur, self._flags() | QTextDocument.FindFlag.FindBackward)
+        if found.isNull():
+            end = QTextCursor(doc)
+            end.movePosition(QTextCursor.MoveOperation.End)
+            found = doc.find(text, end, self._flags() | QTextDocument.FindFlag.FindBackward)
+        if found.isNull():
+            QMessageBox.information(self, "查找", "找不到匹配的文本。")
+            return
+        self.editor.setTextCursor(found)
+        self.editor.ensureCursorVisible()
+
+    def _match(self, selected, text):
+        if self.case_cb.isChecked():
+            return selected == text
+        return selected.lower() == text.lower()
+
+    def replace_one(self):
+        text = self.find_edit.text()
+        if not text:
+            return
+        cur = self.editor.textCursor()
+        if cur.hasSelection() and self._match(cur.selectedText(), text):
+            cur.insertText(self.replace_edit.text())
+            self.find_next()
+        else:
+            self.find_next()
+
+    def replace_all(self):
+        text = self.find_edit.text()
+        if not text:
+            return
+        doc = self.editor.document()
+        flags = self._flags()
+        count = 0
+        cur = QTextCursor(doc)
+        while True:
+            found = doc.find(text, cur, flags)
+            if found.isNull():
+                break
+            found.insertText(self.replace_edit.text())
+            count += 1
+            cur = found
+            cur.setPosition(found.position())
+        QMessageBox.information(self, "替换", f"已替换 {count} 处。")
+        self.editor.setTextCursor(QTextCursor(doc))
+
+
+def launch_find_replace(editor, parent=None, replace_mode=False):
+    """Open the find/replace dialog targeting any QTextEdit (works from any window)."""
+    dlg = FindReplaceDialog(editor, parent, replace_mode)
+    dlg.exec()
 
 
 def resource_path(relative: str) -> str:
@@ -1206,6 +1760,34 @@ def resource_path(relative: str) -> str:
     else:
         base = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base, relative)
+
+
+# Window geometry persistence (per user, stored in the user's home directory)
+def _config_path() -> str:
+    return os.path.join(os.path.expanduser("~"), "md_editor_config.json")
+
+
+def load_window_geometry() -> Optional[str]:
+    try:
+        with open(_config_path(), "r", encoding="utf-8") as f:
+            return json.load(f).get("geometry")
+    except Exception:
+        return None
+
+
+def save_window_geometry(hex_str: str):
+    try:
+        with open(_config_path(), "w", encoding="utf-8") as f:
+            json.dump({"geometry": hex_str}, f)
+    except Exception:
+        pass
+
+
+def clear_window_geometry():
+    try:
+        os.remove(_config_path())
+    except Exception:
+        pass
 
 
 def main():
