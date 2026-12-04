@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# PyInstaller
+build/
+*.spec
+
+# 打包产物（exe 体积大，通过 Releases 分发，不进版本库）
+dist/
+
+# 系统 / 编辑器
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+
+# 临时调试脚本 / 截图
+_*.py
+_shot*.png
+
+# ---------------------------------------------------------------------------
+# 以下为本地内部文档，不纳入公开仓库（本地文件保留，不受影响）
+# ---------------------------------------------------------------------------
+/HANDOVER.md
+/bug记录.txt
+/tools/
+/legacy/

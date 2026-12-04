@@ -1,0 +1,14 @@
+# 统一换行符处理，避免 Windows / Linux 协作时整文件 diff
+* text=auto
+
+# 明确文本类型
+*.py      text
+*.md      text
+*.txt     text
+*.bat     text eol=crlf
+*.ico     binary
+*.png     binary
+
+# 排除导出内容（git archive 时不需要测试与截图）
+/tests/   export-ignore
+/docs/    export-ignore
